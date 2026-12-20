@@ -18,14 +18,11 @@ using ForwardDiff
     @test_throws ArgumentError SnoptOptimizer(additional_options = Dict("Major step limit" => true))
     @test_throws ArgumentError SnoptOptimizer(additional_options = Dict("Major step limit" => [2.0]))
 
-    if SNOPT.has_snopt()
-        @test_throws ArgumentError SnoptOptimizer(
-            additional_options = Dict("Definitely unknown option" => 1)
-        )
-        @test_throws ArgumentError SnoptOptimizer(
-            additional_options = Dict("Hessian" => "definitely invalid")
-        )
-    end
+    # The constructor does not call the SNOPT library: option names and values that only
+    # SNOPT can check are accepted here and rejected by `solve`.
+    @test SnoptOptimizer(
+        additional_options = Dict("Definitely unknown option" => 1)
+    ) isa SnoptOptimizer
 
     # Valid combinations should construct without error.
     @test SnoptOptimizer(hessian = "limited_memory") isa SnoptOptimizer
@@ -73,13 +70,13 @@ using ForwardDiff
     @test OptimizationSNOPT.snopt_bound_value(Inf) == OptimizationSNOPT.SNOPT_BOUND_INF
     @test OptimizationSNOPT.snopt_bound_value(-Inf) == -OptimizationSNOPT.SNOPT_BOUND_INF
     @test OptimizationSNOPT.snopt_returned_without_evaluating(
-        (status = 0, ws = (major_itns = 0, iterations = 0))
+        0, (major_itns = 0, iterations = 0)
     )
     @test !OptimizationSNOPT.snopt_returned_without_evaluating(
-        (status = 1, ws = (major_itns = 0, iterations = 0))
+        1, (major_itns = 0, iterations = 0)
     )
     @test !OptimizationSNOPT.snopt_returned_without_evaluating(
-        (status = 0, ws = (major_itns = 1, iterations = 2))
+        0, (major_itns = 1, iterations = 2)
     )
 end
 
@@ -187,9 +184,13 @@ include("adapter_contracts.jl")
     end
 end
 
-# The solver tests need the licensed SNOPT library, which CI runners do not have.
-if SNOPT.has_snopt()
-    include("solver_tests.jl")
-else
-    @info "SNOPT library not found: skipping the solver tests"
+include("evaluator_tests.jl")
+
+if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :OptimizationAlgSpec)
+    @testset "alg_spec metadata" begin
+        spec = SciMLBase.alg_spec(SnoptOptimizer)
+        @test spec isa SciMLBase.OptimizationAlgSpec
+        @test spec.id === :snopt
+        @test SciMLBase.alg_spec(SnoptOptimizer()) == spec
+    end
 end

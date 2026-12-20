@@ -3,15 +3,13 @@ module OptimizationSNOPT
 # Not re-exported: the optimization API comes from `Optimization`/`OptimizationBase`,
 # which the user loads directly. This package's public surface is its own solver.
 using ADTypes: ADTypes
-using OptimizationBase: OptimizationBase
+using OptimizationBase: OptimizationBase, OptimizationCache, OptimizationVerbosity
 using Printf: Printf, @printf, @sprintf
-using SNOPT: SNOPT, SnoptB, initialize, make_confun, make_dummy_confun,
+using SNOPT: SNOPT, SnoptB, SnoptResult, initialize, make_confun, make_dummy_confun,
     make_objfun, set_option!, snoptb!
-using SciMLBase: SciMLBase, OptimizationFunction, OptimizationProblem
+using SciMLBase: SciMLBase, OptimizationProblem
 using SciMLLogging: SciMLLogging
 using SparseArrays: SparseArrays, SparseMatrixCSC, nnz, nonzeros
-using SymbolicIndexingInterface: SymbolicIndexingInterface, parameter_symbols,
-    variable_symbols
 
 export SnoptOptimizer
 export SnoptTrace
@@ -61,6 +59,8 @@ over the fields.
 Throws an `ArgumentError` for a value of the wrong type or range, for a `Bool` option
 value, for an option in `additional_options` that has its own keyword, or for a
 duplicate option name.
+The constructor does not call the SNOPT library, so `solve` throws the
+`ArgumentError` for an option name or value that only SNOPT can reject.
 
 # Examples
 
@@ -110,17 +110,6 @@ sol = solve(prob, opt; maxiters = 500)
         )
         hessian = validate_hessian_option(hessian)
         additional_options = validate_additional_options(additional_options)
-        validate_snopt_optimizer_options!(
-            major_print_level,
-            minor_print_level,
-            major_iterations_limit,
-            minor_iterations_limit,
-            major_optimality_tolerance,
-            major_feasibility_tolerance,
-            minor_feasibility_tolerance,
-            hessian,
-            additional_options
-        )
         new(
             major_print_level, minor_print_level,
             major_iterations_limit, minor_iterations_limit,
@@ -139,6 +128,8 @@ OptimizationBase.supports_sense(::SnoptOptimizer) = true
 
 SciMLBase.supports_opt_cache_interface(alg::SnoptOptimizer) = true
 SciMLBase.requiresgradient(opt::SnoptOptimizer) = true
+# SNOPT requests the objective and its gradient in one call at most points.
+SciMLBase.allowsfg(opt::SnoptOptimizer) = true
 SciMLBase.requireshessian(opt::SnoptOptimizer) = false
 SciMLBase.requiresconsjac(opt::SnoptOptimizer) = true
 SciMLBase.requiresconshess(opt::SnoptOptimizer) = false
@@ -146,7 +137,7 @@ SciMLBase.allowsbounds(opt::SnoptOptimizer) = true
 SciMLBase.allowsconstraints(opt::SnoptOptimizer) = true
 
 include("callback.jl")
-include("cache.jl")
+include("evaluator.jl")
 
 snopt_show_trace(verbose) = false
 snopt_show_trace(verbose::Bool) = verbose
@@ -360,54 +351,6 @@ function apply_snopt_option!(ws, key::String, value)
     return ws
 end
 
-function validate_snopt_option_pairs_with_library!(options)
-    SNOPT.has_snopt() || return nothing
-    # Note: this creates (and closes) a temporary SNOPT workspace, which — by
-    # SNOPT's single-active-workspace rule — finalizes any manually managed
-    # SNOPT.jl workspace that is currently open in the process.
-    lock(SNOPT.SNOPT_LOCK) do
-        ws = initialize("", "", 1000, 1000)
-        try
-            redirect_stdout(devnull) do
-                redirect_stderr(devnull) do
-                    for (key, value) in options
-                        apply_snopt_option!(ws, key, value)
-                    end
-                end
-            end
-        finally
-            close(ws)
-        end
-    end
-    return nothing
-end
-
-function validate_snopt_optimizer_options!(
-        major_print_level,
-        minor_print_level,
-        major_iterations_limit,
-        minor_iterations_limit,
-        major_optimality_tolerance,
-        major_feasibility_tolerance,
-        minor_feasibility_tolerance,
-        hessian,
-        additional_options
-    )
-    options = snopt_optimizer_option_pairs(
-        major_print_level,
-        minor_print_level,
-        major_iterations_limit,
-        minor_iterations_limit,
-        major_optimality_tolerance,
-        major_feasibility_tolerance,
-        minor_feasibility_tolerance,
-        hessian,
-        additional_options
-    )
-    validate_snopt_option_pairs_with_library!(options)
-    return nothing
-end
-
 function configure_snopt_options!(
         ws,
         opt::SnoptOptimizer;
@@ -460,7 +403,7 @@ function snopt_workspace_lengths(
 end
 
 function map_optimizer_args(
-        cache,
+        evaluator::SnoptEvaluator,
         opt::SnoptOptimizer;
         maxiters::Union{Number, Nothing} = nothing,
         maxtime::Union{Number, Nothing} = nothing,
@@ -470,10 +413,12 @@ function map_optimizer_args(
         trace_level = SnoptTraceMinimal(),
         store_trace = Val(false),
         progress::Bool = false,
-        callback = nothing
+        callback = nothing,
+        iterations::Ref{Int} = Ref(0)
     )
-    n = cache.n
-    nc = cache.num_cons
+    cache = evaluator.cache
+    n = evaluator.n
+    nc = evaluator.num_cons
 
     m_eff = nc > 0 ? nc : 1
 
@@ -504,11 +449,11 @@ function map_optimizer_args(
             Int32.(vcat(1, fill(2, n))),
             Int32[1], Float64[0.0]
         )
-    elseif cache.J isa SparseMatrixCSC
+    elseif evaluator.J isa SparseMatrixCSC
         SparseMatrixCSC{Float64, Int32}(
             nc, n,
-            Int32.(cache.J.colptr), Int32.(cache.J.rowval),
-            zeros(Float64, nnz(cache.J))
+            Int32.(evaluator.J.colptr), Int32.(evaluator.J.rowval),
+            zeros(Float64, nnz(evaluator.J))
         )
     else
         rowval = repeat(Int32.(1:nc), n)
@@ -527,25 +472,20 @@ function map_optimizer_args(
     ws = initialize("", "", leniw, lenrw)
     try
         logger = SnoptProgressLogger(
-            progress, callback, show_output, n, maxiters, cache.iterations;
+            progress, callback, show_output, n, maxiters, iterations;
             trace_level, store_trace, lb = user_lb, ub = user_ub,
             algorithm = opt,
             sense = cache.sense,
-            ws_rw = ws.rw
+            workspace = ws
         )
 
-        objfun = make_objfun(
-            x -> eval_objective(cache, x),
-            (g, x) -> eval_objective_gradient(cache, g, x),
-            ws.iw
-        )
+        objfun = make_objfun((g, x) -> eval_objective_and_gradient(evaluator, g, x), ws)
 
         active_confun = if nc > 0
             make_confun(
-                (c, x) -> eval_constraint(cache, c, x),
-                (jnzval, x) -> eval_constraint_jacobian(cache, jnzval, x),
+                (c, jnzval, x) -> eval_constraint_and_jacobian(evaluator, c, jnzval, x),
                 J,
-                ws.iw
+                ws
             )
         else
             make_dummy_confun()
@@ -558,9 +498,8 @@ function map_optimizer_args(
                 0.0, 0, Float64[], objfun, active_confun
             ), logger
     catch
-        # Do not leave a half-configured workspace alive until the GC runs
-        # (e.g. when SNOPT rejects an option that was valid at construction
-        # time but not for this solve, such as "Time limit" on older builds).
+        # Do not leave a half-configured workspace open until the GC runs, for example
+        # when SNOPT rejects an option.
         close(ws)
         rethrow()
     end
@@ -633,49 +572,53 @@ function map_retcode(inform::Int)
 end
 
 function run_snopt_attempt(
-        cache::SnoptCache,
+        evaluator::SnoptEvaluator,
+        iterations::Ref{Int},
         maxiters::Union{Int, Nothing},
         maxtime::Union{Float64, Nothing},
         abstol::Union{Float64, Nothing},
         reltol::Union{Float64, Nothing}
     )
+    cache = evaluator.cache
+    # The default callback does nothing, so SNOPT runs without `snstop` for it.
+    callback = cache.callback === OptimizationBase.DEFAULT_CALLBACK ? nothing :
+        cache.callback
     opt_setup, logger = map_optimizer_args(
-        cache,
+        evaluator,
         cache.opt;
-        abstol = abstol,
-        reltol = reltol,
-        maxiters = maxiters,
-        maxtime = maxtime,
+        abstol,
+        reltol,
+        maxiters,
+        maxtime,
         verbose = cache.solver_args.show_trace,
-        trace_level = cache.solver_args.trace_level,
-        store_trace = cache.solver_args.store_trace,
-        progress = cache.progress,
-        callback = cache.callback
+        cache.solver_args.trace_level,
+        cache.solver_args.store_trace,
+        cache.progress,
+        callback,
+        iterations
     )
 
-    opt_setup.x[1:cache.n] .= cache.reinit_cache.u0
-
+    # The workspace is closed here on every path, because SNOPT keeps global Fortran
+    # state: a workspace left open makes the next solve in the process return at once
+    # with inform=0. `SnoptResult` copies the results, so they stay valid after `close`.
     try
-        if uses_snstop(logger)
+        opt_setup.x[1:evaluator.n] .= cache.reinit_cache.u0
+        inform = if uses_snstop(logger)
             snoptb!(opt_setup; snstop = logger)
         else
             snoptb!(opt_setup)
         end
-    catch
+        return logger, Int(inform), SnoptResult(opt_setup)
+    finally
         close(opt_setup.ws)
-        rethrow()
     end
-
-    return opt_setup, logger
 end
 
-function snopt_returned_without_evaluating(opt_setup)
-    return opt_setup.status == 0 &&
-        opt_setup.ws.major_itns == 0 &&
-        opt_setup.ws.iterations == 0
+function snopt_returned_without_evaluating(inform::Integer, result)
+    return inform == 0 && result.major_itns == 0 && result.iterations == 0
 end
 
-function SciMLBase.__solve(cache::SnoptCache)
+function SciMLBase.__solve(cache::OptimizationCache{O}) where {O <: SnoptOptimizer}
     maxiters = check_and_convert_maxiters(cache.solver_args.maxiters)
     maxtime = check_and_convert_maxtime(cache.solver_args.maxtime)
     abstol = check_and_convert_tolerance(:abstol, cache.solver_args.abstol)
@@ -683,47 +626,42 @@ function SciMLBase.__solve(cache::SnoptCache)
     all(isfinite, cache.reinit_cache.u0) ||
         throw(ArgumentError("u0 must contain only finite values"))
 
-    # Evaluation counters are per-solve statistics; reset them so repeated
-    # solve!(cache) calls do not accumulate across solves.
-    cache.f_calls = 0
-    cache.f_grad_calls = 0
-    cache.iterations[] = 0
+    # The evaluator holds the evaluation counters, so each solve starts them at zero.
+    evaluator = SnoptEvaluator(cache)
+    iterations = Ref(0)
+    n = evaluator.n
+    num_cons = evaluator.num_cons
 
     start_time = time()
     # Hold SNOPT's process lock across the attempts and the result reads, because
     # Fortran permits one active workspace. Solves run sequentially; use separate
     # processes for parallel solves.
-    opt_setup, logger, minimizer, lambda = lock(SNOPT.SNOPT_LOCK) do
-        opt_setup, logger = run_snopt_attempt(cache, maxiters, maxtime, abstol, reltol)
-        if snopt_returned_without_evaluating(opt_setup)
-            close(opt_setup.ws)
+    logger, inform, result = SNOPT.with_snopt_lock() do
+        logger, inform, result = run_snopt_attempt(
+            evaluator, iterations, maxiters, maxtime, abstol, reltol
+        )
+        if snopt_returned_without_evaluating(inform, result)
             @warn "SNOPT returned inform=0 without evaluating the problem; retrying once with a fresh workspace"
-            opt_setup, logger = run_snopt_attempt(cache, maxiters, maxtime, abstol, reltol)
+            logger, inform, result = run_snopt_attempt(
+                evaluator, iterations, maxiters, maxtime, abstol, reltol
+            )
         end
-
-        # Read results before finalization in case f_snend touches the
-        # workspace arrays.
-        minimizer = opt_setup.ws.x[1:cache.n]
-        lambda = copy(opt_setup.lambda[1:(cache.n + cache.num_cons)])
-
-        # Call f_snend immediately rather than relying on the GC finalizer.
-        # SNOPT7 has global Fortran state; without this, a second solve in the
-        # same process sees stale state and returns instantly with inform=0.
-        close(opt_setup.ws)
-        opt_setup, logger, minimizer, lambda
+        logger, inform, result
     end
 
-    opt_ret = map_retcode(opt_setup.status)
-    internal_minimum = opt_setup.obj_val
+    opt_ret = map_retcode(inform)
+    minimizer = result.x
+    lambda = result.lambda
+    internal_minimum = result.objective
     minimum = cache.sense === OptimizationBase.MaxSense ? -internal_minimum : internal_minimum
-    iterations = opt_setup.ws.iterations
-    major_itns = opt_setup.ws.major_itns
-    num_inf = opt_setup.ws.num_inf
-    sum_inf = opt_setup.ws.sum_inf
+    iterations = result.iterations
+    major_itns = result.major_itns
+    num_inf = result.num_inf
+    sum_inf = result.sum_inf
     trace_objective = minimum
-    if !snopt_returned_without_evaluating(opt_setup)
+    if !snopt_returned_without_evaluating(inform, result)
         finish_trace!(
-            logger, opt_setup.status, trace_objective;
+            logger, inform, trace_objective;
             major_iter = major_itns, minor_iter = iterations
         )
     end
@@ -733,12 +671,11 @@ function SciMLBase.__solve(cache::SnoptCache)
         Base.@logmsg(Base.LogLevel(-1), "", progress = 1)
     end
 
-    cache.iterations[] = major_itns
     stats = OptimizationBase.OptimizationStats(;
         time = time() - start_time,
         iterations = major_itns,
-        fevals = cache.f_calls,
-        gevals = cache.f_grad_calls
+        fevals = evaluator.f_calls,
+        gevals = evaluator.f_grad_calls
     )
 
     return SciMLBase.build_solution(
@@ -746,32 +683,41 @@ function SciMLBase.__solve(cache::SnoptCache)
         cache.opt,
         minimizer,
         minimum;
-        original = (inform = opt_setup.status, lambda, iterations, major_itns, num_inf, sum_inf, trace),
+        original = (; inform, lambda, iterations, major_itns, num_inf, sum_inf, trace),
         retcode = opt_ret,
-        stats = stats
+        stats
     )
 end
 
+# `verbose = true`, a verbosity preset or `show_trace = true` prints the trace table.
+# The cache keeps that choice and the trace keywords in `solver_args`.
 function SciMLBase.__init(
         prob::OptimizationProblem,
         opt::SnoptOptimizer;
-        maxiters::Union{Number, Nothing} = nothing,
-        maxtime::Union{Number, Nothing} = nothing,
-        abstol::Union{Number, Nothing} = nothing,
-        reltol::Union{Number, Nothing} = nothing,
+        callback = OptimizationBase.DEFAULT_CALLBACK,
         progress::Bool = false,
         show_trace = nothing,
         trace_level = SnoptTraceMinimal(),
         store_trace = Val(false),
-        verbose = OptimizationBase.DEFAULT_VERBOSE,
+        verbose = OptimizationVerbosity(),
         kwargs...
     )
-    final_verbose = isnothing(show_trace) ? verbose : show_trace
-    return SnoptCache(
-        prob, opt; maxiters, maxtime, abstol, reltol, progress,
-        verbose = final_verbose, trace_level, store_trace, kwargs...
+    if prob.int !== nothing && any(prob.int)
+        # Follow OptimizationIpopt's convention: solve the continuous
+        # relaxation, but say so instead of silently dropping integrality.
+        @warn "SNOPT is a continuous NLP solver; integer variables (`int` in " *
+            "OptimizationProblem) are relaxed and solved as continuous"
+    end
+    return OptimizationCache(
+        prob, opt; callback, progress, verbose,
+        show_trace = snopt_show_trace(isnothing(show_trace) ? verbose : show_trace),
+        trace_level = normalize_trace_level(trace_level), store_trace,
+        kwargs...
     )
 end
 
+if isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :OptimizationAlgSpec)
+    include("alg_specs.jl")
+end
 
 end # module OptimizationSNOPT

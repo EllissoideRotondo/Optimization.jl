@@ -31,10 +31,9 @@ function test_hs071(backend, optimizer)
         return x[1] * x[4] * (x[1] + x[2] + x[3]) + x[3]
     end
     function constraints(res, x, _)
-        return res .= [
-            x[1] * x[2] * x[3] * x[4],
-            x[1]^2 + x[2]^2 + x[3]^2 + x[4]^2,
-        ]
+        res[1] = x[1] * x[2] * x[3] * x[4]
+        res[2] = x[1]^2 + x[2]^2 + x[3]^2 + x[4]^2
+        return
     end
     prob = OptimizationProblem(
         OptimizationFunction(objective, backend; cons = constraints),
@@ -247,12 +246,24 @@ end
     @test SciMLBase.successful_retcode(sol)
 end
 
+@testset "solve rejects an option that SNOPT does not accept" begin
+    @testset "$(first(only(options)))" for options in (
+            Dict("Definitely unknown option" => 1),
+            Dict("Hessian" => "definitely invalid"),
+        )
+        opt = SnoptOptimizer(additional_options = options)
+        @test_throws ArgumentError solve(rosenbrock_prob, opt)
+    end
+    # A rejected option closes the workspace, so the next solve runs.
+    @test SciMLBase.successful_retcode(solve(rosenbrock_prob, SnoptOptimizer()))
+end
+
 @testset "Solves wait while another task holds the SNOPT lock" begin
     f = OptimizationFunction((x, p) -> sum(abs2, x), AutoForwardDiff())
     lock_prob = OptimizationProblem(f, [1.0])
     started = Channel{Nothing}(1)
     pending = nothing
-    lock(SNOPT.SNOPT_LOCK) do
+    SNOPT.with_snopt_lock() do
         pending = @async begin
             put!(started, nothing)
             solve(lock_prob, SnoptOptimizer(major_print_level = 0))
@@ -262,4 +273,20 @@ end
         @test !istaskdone(pending)
     end
     @test SciMLBase.successful_retcode(fetch(pending))
+end
+
+@testset "An error in the objective stops the solve and closes the workspace" begin
+    calls = Ref(0)
+    function failing_objective(x, p)
+        (calls[] += 1) == 3 && error("objective failed")
+        return rosenbrock(x, p)
+    end
+    gradient(G, x, p) = ForwardDiff.gradient!(G, y -> rosenbrock(y, p), x)
+    prob = OptimizationProblem(
+        OptimizationFunction(failing_objective; grad = gradient), zeros(2), [1.0, 100.0]
+    )
+    @test_throws ErrorException solve(prob, SnoptOptimizer())
+    # SNOPT does not call the objective again after the error.
+    @test calls[] == 3
+    @test SciMLBase.successful_retcode(solve(rosenbrock_prob, SnoptOptimizer()))
 end

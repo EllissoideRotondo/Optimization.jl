@@ -4,7 +4,6 @@ struct SnoptTraceLevel
     store_frequency::Int
 end
 
-const SNOPT_DUAL_INFEASIBILITY_INDEX = 430
 const TRACE_HEADER_REPEAT_INTERVAL = 25
 
 function validate_trace_frequency(name::Symbol, value)
@@ -187,7 +186,7 @@ mutable struct SnoptProgressLogger{C, I, A, S}
     ub::Vector{Float64}
     last_constraint_violation::Ref{Float64}
     last_optimality::Ref{Float64}
-    ws_rw::Vector{Float64}
+    workspace::Union{Nothing, SNOPT.SnoptWorkspace}
     rows_printed::Ref{Int}
     trace_history::Vector{SnoptTraceEntry}
 end
@@ -206,7 +205,7 @@ function SnoptProgressLogger(
         ub = fill(Inf, n),
         algorithm = nothing,
         sense = OptimizationBase.MinSense,
-        ws_rw = Float64[]
+        workspace = nothing
     )
     return SnoptProgressLogger(
         progress,
@@ -229,7 +228,7 @@ function SnoptProgressLogger(
         Float64.(ub),
         Ref(NaN),
         Ref(NaN),
-        ws_rw isa Vector{Float64} ? ws_rw : Float64.(ws_rw),
+        workspace,
         Ref(0),
         SnoptTraceEntry[]
     )
@@ -311,13 +310,10 @@ function print_trace_entry(io::IO, entry::SnoptTraceEntry, level::SnoptTraceLeve
     return nothing
 end
 
-function snopt_workspace_value(values::Vector{Float64}, index::Int)
-    return length(values) >= index ? values[index] : NaN
-end
-
 function current_optimality(cb::SnoptProgressLogger)
     isfinite(cb.last_optimality[]) && return max(cb.last_optimality[], 0.0)
-    value = snopt_workspace_value(cb.ws_rw, SNOPT_DUAL_INFEASIBILITY_INDEX)
+    cb.workspace === nothing && return NaN
+    value = SNOPT.dual_infeasibility(cb.workspace)
     return isfinite(value) ? max(value, 0.0) : NaN
 end
 
@@ -433,7 +429,8 @@ function finish_trace!(
         objective,
         NaN,
         cb.last_constraint_violation[],
-        current_optimality(cb),
+        # A solve that stops before the first major iteration has no optimality measure.
+        major_iter == 0 && !isfinite(cb.last_optimality[]) ? NaN : current_optimality(cb),
         cb.has_u[] ? bounds_violation(cb.u, cb.lb, cb.ub) : NaN,
         nothing,
         nothing,
